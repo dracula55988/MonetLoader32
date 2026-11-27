@@ -1,0 +1,88 @@
+name: build-32bit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply SAMP patch to cpp/main.cpp
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          p = 'cpp/main.cpp'
+          t = open(p).read()
+
+          old1 = """  if (
+          #if SAMP_MODE == 1
+                lib_manager::samp_base != 0 &&
+          #endif
+                scan_netgame.first == monethook::scanner::result::success && scan_raknet.first == monethook::scanner::result::success) {"""
+          new1 = """  logger::log<logger::LV_SYSTEM, false>(nullptr,
+                "[samp-diag] profile='{}' samp_name='{}' samp_base={:#x} samp_path='{}' netgame_scan={} raknet_scan={}",
+                compat::profile_name, compat::samp_name, lib_manager::samp_base,
+                lib_manager::samp_path, static_cast<int>(scan_netgame.first),
+                static_cast<int>(scan_raknet.first));
+
+          """ + old1
+          assert old1 in t, 'anchor 1 not found in cpp/main.cpp'
+          t = t.replace(old1, new1)
+
+          old2 = """  if (lib_manager::gtasa_base != 0
+          #if SAMP_MODE == 2
+                && lib_manager::samp_base != 0
+          #endif
+            ) {
+              void* handle = dlopen(compat::gtasa_name.c_str(), RTLD_LAZY | RTLD_NOLOAD);"""
+          new2 = """#if SAMP_MODE == 1
+            // libsamp may be mapped slightly after libGTASA: wait up to 30s for it.
+            if (lib_manager::gtasa_base != 0 && lib_manager::samp_base == 0
+                && !compat::samp_name.empty()) {
+              static const auto t0 = std::chrono::steady_clock::now();
+              if (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) {
+                return false;
+              }
+            }
+          #endif
+
+          """ + old2
+          assert old2 in t, 'anchor 2 not found in cpp/main.cpp'
+          t = t.replace(old2, new2)
+
+          open(p, 'w').write(t)
+          print('main.cpp patched')
+          PY
+
+      - name: Configure (armeabi-v7a)
+        shell: bash
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "Using NDK: $NDK"
+          cmake -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: bash
+        run: cmake --build build -j4
+
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir out
+          find build -name 'libmonetloader.so' -exec cp {} out/ \;
+          cp lib/lua/bin/armeabi-v7a/shared_release/libluajit-5.1.so out/ || echo "luajit shared lib not found"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: monetloader-armeabi-v7a
+          path: out/
+          
